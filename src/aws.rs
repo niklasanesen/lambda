@@ -1,5 +1,10 @@
 use crate::{Ctx, database::DatabaseConnection, error::AppError};
 use anyhow::Context;
+use aws_config::SdkConfig;
+use aws_sdk_sts::{
+    config::{Credentials, SharedCredentialsProvider},
+    error::ProvideErrorMetadata,
+};
 use axum::{
     Json,
     extract::State,
@@ -99,7 +104,9 @@ struct CfRes {
 
 pub async fn events(
     DatabaseConnection(mut db_conn): DatabaseConnection,
-    State(Ctx { reqwest, .. }): State<Ctx>,
+    State(Ctx {
+        reqwest, aws_cfg, ..
+    }): State<Ctx>,
     Json(CfReq {
         request_type,
         request_id,
@@ -110,7 +117,7 @@ pub async fn events(
     }): Json<CfReq>,
 ) -> Result<(), AppError> {
     let (status, reason) =
-        match events_helper(&resource_properties, &mut db_conn, request_type).await {
+        match events_helper(&resource_properties, &mut db_conn, request_type, aws_cfg).await {
             Ok(()) => (Status::Success, None),
             Err(e) => (Status::Failed, Some(e.to_string())),
         };
@@ -140,6 +147,7 @@ async fn events_helper(
     }: &Props,
     db_conn: &mut MultiplexedConnection,
     request_type: ReqType,
+    aws_cfg: SdkConfig,
 ) -> anyhow::Result<()> {
     let aws_key = format!("aws:{external_id}");
     let stored_role_arn: Option<String> = db_conn.get(&aws_key).await?;
@@ -153,6 +161,7 @@ async fn events_helper(
                 );
                 return Ok(());
             }
+            try_assume_role(true, aws_cfg, role_arn, *external_id).await?;
             db_conn
                 .set_ex::<_, _, ()>(aws_key, role_arn, SESSION_TTL)
                 .await?;
@@ -164,4 +173,50 @@ async fn events_helper(
         }
     };
     Ok(())
+}
+
+async fn try_assume_role(
+    delay: bool,
+    aws_cfg: SdkConfig,
+    role_arn: &str,
+    external_id: Uuid,
+) -> anyhow::Result<SdkConfig> {
+    if delay {
+        tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
+    }
+    let sts = aws_sdk_sts::Client::new(&aws_cfg);
+    let mut attempt = 1;
+    let out = loop {
+        let res = sts
+            .assume_role()
+            .role_arn(role_arn)
+            .external_id(external_id)
+            .role_session_name("lambda-new-session")
+            .send()
+            .await;
+        match res {
+            Ok(out) => break out,
+            Err(e) if attempt < 3 => match e.code() {
+                Some("AccessDenied") => {
+                    tokio::time::sleep(tokio::time::Duration::from_secs(attempt * 5)).await;
+                    attempt += 1;
+                }
+                _ => anyhow::bail!("failed to assume role"),
+            },
+            Err(_) => anyhow::bail!("failed to assume role"),
+        }
+    };
+    let creds = out
+        .credentials
+        .context("missing credentials from assume role output")?;
+    Ok(aws_cfg
+        .into_builder()
+        .credentials_provider(SharedCredentialsProvider::new(Credentials::new(
+            creds.access_key_id,
+            creds.secret_access_key,
+            Some(creds.session_token),
+            std::time::SystemTime::try_from(creds.expiration).ok(),
+            "lambda-new-provider",
+        )))
+        .build())
 }

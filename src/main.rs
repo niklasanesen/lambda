@@ -1,4 +1,5 @@
 use crate::database::ConnectionPool;
+use aws_config::{BehaviorVersion, SdkConfig};
 use axum::{
     Router,
     routing::{get, post},
@@ -14,6 +15,7 @@ struct Ctx {
     redis: ConnectionPool,
     prod: bool,
     reqwest: reqwest::Client,
+    aws_cfg: SdkConfig,
 }
 
 #[tokio::main]
@@ -28,10 +30,13 @@ async fn main() -> anyhow::Result<()> {
 
     let reqwest = reqwest::Client::new();
 
+    let aws_cfg = aws_config::load_defaults(BehaviorVersion::latest()).await;
+
     let ctx = Ctx {
         redis,
         prod,
         reqwest,
+        aws_cfg,
     };
 
     let app = Router::new()
