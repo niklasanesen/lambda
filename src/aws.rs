@@ -1,5 +1,7 @@
 use crate::{Ctx, database::DatabaseConnection, error::AppError};
+use anyhow::Context;
 use axum::{
+    Json,
     extract::State,
     response::{IntoResponse, Redirect},
 };
@@ -7,6 +9,8 @@ use axum_extra::extract::{
     CookieJar,
     cookie::{Cookie, SameSite},
 };
+use redis::{AsyncCommands, aio::MultiplexedConnection};
+use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 const SESSION: &str = "session";
@@ -46,4 +50,118 @@ pub async fn connect(
     );
 
     Ok((jar.add(session), Redirect::to(&connect_url)))
+}
+
+#[derive(Deserialize)]
+enum ReqType {
+    Create,
+    Update,
+    Delete,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct Props {
+    external_id: Uuid,
+    role_arn: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+pub struct CfReq {
+    request_type: ReqType,
+    request_id: String,
+    stack_id: String,
+    #[serde(rename = "ResponseURL")]
+    response_url: String,
+    logical_resource_id: String,
+    resource_properties: Props,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "UPPERCASE")]
+enum Status {
+    Success,
+    Failed,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "PascalCase")]
+struct CfRes {
+    status: Status,
+    request_id: String,
+    stack_id: String,
+    logical_resource_id: String,
+    physical_resource_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reason: Option<String>,
+}
+
+pub async fn events(
+    DatabaseConnection(mut db_conn): DatabaseConnection,
+    State(Ctx { reqwest, .. }): State<Ctx>,
+    Json(CfReq {
+        request_type,
+        request_id,
+        stack_id,
+        response_url,
+        logical_resource_id,
+        resource_properties,
+    }): Json<CfReq>,
+) -> Result<(), AppError> {
+    let (status, reason) =
+        match events_helper(&resource_properties, &mut db_conn, request_type).await {
+            Ok(()) => (Status::Success, None),
+            Err(e) => (Status::Failed, Some(e.to_string())),
+        };
+    let body = CfRes {
+        status,
+        request_id,
+        stack_id,
+        logical_resource_id,
+        physical_resource_id: resource_properties.external_id.to_string(),
+        reason,
+    };
+    reqwest
+        .put(response_url)
+        .json(&body)
+        .send()
+        .await
+        .context("failed to send request to cloudformation")?
+        .error_for_status()
+        .context("cloudformation server returned an error")?;
+    Ok(())
+}
+
+async fn events_helper(
+    Props {
+        external_id,
+        role_arn,
+    }: &Props,
+    db_conn: &mut MultiplexedConnection,
+    request_type: ReqType,
+) -> anyhow::Result<()> {
+    let aws_key = format!("aws:{external_id}");
+    let stored_role_arn: Option<String> = db_conn.get(&aws_key).await?;
+    match request_type {
+        ReqType::Create | ReqType::Update => {
+            let stored_role_arn = stored_role_arn.context("unknown or expired aws connection")?;
+            if !stored_role_arn.is_empty() {
+                anyhow::ensure!(
+                    stored_role_arn == *role_arn,
+                    "aws connection already in use"
+                );
+                return Ok(());
+            }
+            db_conn
+                .set_ex::<_, _, ()>(aws_key, role_arn, SESSION_TTL)
+                .await?;
+        }
+        ReqType::Delete => {
+            if stored_role_arn.as_deref() == Some(role_arn.as_str()) {
+                db_conn.del::<_, ()>(aws_key).await?;
+            }
+        }
+    };
+    Ok(())
 }
