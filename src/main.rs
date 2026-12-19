@@ -2,12 +2,14 @@ use crate::database::ConnectionPool;
 use axum::{Router, routing::get};
 use std::env;
 
+mod aws;
 mod database;
 mod error;
 
 #[derive(Clone)]
 struct Ctx {
     redis: ConnectionPool,
+    prod: bool,
 }
 
 #[tokio::main]
@@ -18,10 +20,13 @@ async fn main() -> anyhow::Result<()> {
         .build(redis::Client::open(env::var("REDIS_URL")?)?)
         .await?;
 
-    let ctx = Ctx { redis };
+    let prod = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_owned()) == "production";
+
+    let ctx = Ctx { redis, prod };
 
     let app = Router::new()
         .route("/", get(|| async { "Hello, World!" }))
+        .route("/aws/connect", get(aws::connect))
         .with_state(ctx);
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;

@@ -1,4 +1,4 @@
-use crate::error::AppError;
+use crate::{Ctx, error::AppError};
 use axum::{
     extract::{FromRef, FromRequestParts},
     http::request::Parts,
@@ -6,7 +6,7 @@ use axum::{
 
 pub type ConnectionPool = bb8::Pool<redis::Client>;
 
-pub struct DatabaseConnection(bb8::PooledConnection<'static, redis::Client>);
+pub struct DatabaseConnection(pub bb8::PooledConnection<'static, redis::Client>);
 
 impl<S> FromRequestParts<S> for DatabaseConnection
 where
@@ -21,5 +21,11 @@ where
         let conn = pool.get_owned().await?;
 
         Ok(Self(conn))
+    }
+}
+
+impl FromRef<Ctx> for ConnectionPool {
+    fn from_ref(ctx: &Ctx) -> ConnectionPool {
+        ctx.redis.clone()
     }
 }
