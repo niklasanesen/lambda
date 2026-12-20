@@ -1,10 +1,12 @@
 use crate::database::ConnectionPool;
 use aws_config::{BehaviorVersion, SdkConfig};
-use axum::{
-    Router,
-    routing::{get, post},
-};
+use axum::{Router, http::HeaderValue, routing::get};
+use reqwest::Method;
 use std::env;
+use tower_http::{
+    cors::{AllowHeaders, CorsLayer},
+    services::ServeDir,
+};
 
 mod aws;
 mod database;
@@ -16,6 +18,8 @@ struct Ctx {
     prod: bool,
     reqwest: reqwest::Client,
     aws_cfg: SdkConfig,
+    client_url: String,
+    api_url: String,
 }
 
 #[tokio::main]
@@ -27,6 +31,9 @@ async fn main() -> anyhow::Result<()> {
         .await?;
 
     let prod = env::var("ENVIRONMENT").unwrap_or_else(|_| "development".to_owned()) == "production";
+    let client_url =
+        env::var("CLIENT_URL").unwrap_or_else(|_| "http://127.0.0.1:8080/web".to_owned());
+    let api_url = env::var("API_URL").unwrap_or_else(|_| "http://127.0.0.1:8080".to_owned());
 
     let reqwest = reqwest::Client::new();
 
@@ -37,13 +44,25 @@ async fn main() -> anyhow::Result<()> {
         prod,
         reqwest,
         aws_cfg,
+        client_url,
+        api_url,
     };
 
-    let app = Router::new()
+    let cors = CorsLayer::new()
+        .allow_methods([Method::GET])
+        .allow_origin("https://lambda.new".parse::<HeaderValue>()?)
+        .allow_headers(AllowHeaders::mirror_request())
+        .allow_credentials(true);
+
+    let mut app = Router::new()
         .route("/", get(|| async { "Hello, World!" }))
-        .route("/aws/connect", get(aws::connect))
-        .route("/aws/events", post(aws::events))
-        .with_state(ctx);
+        .nest("/aws", aws::mount())
+        .with_state(ctx)
+        .layer(cors);
+
+    if !prod {
+        app = app.nest_service("/web", ServeDir::new("web"))
+    }
 
     let listener = tokio::net::TcpListener::bind("127.0.0.1:8080").await?;
     println!("listening on http://{}", listener.local_addr()?);

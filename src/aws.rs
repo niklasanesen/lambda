@@ -1,14 +1,21 @@
-use crate::{Ctx, database::DatabaseConnection, error::AppError};
+use crate::{
+    Ctx,
+    database::{ConnectionPool, DatabaseConnection},
+    error::AppError,
+};
 use anyhow::Context;
+use askama::Template;
 use aws_config::SdkConfig;
 use aws_sdk_sts::{
     config::{Credentials, SharedCredentialsProvider},
     error::ProvideErrorMetadata,
 };
 use axum::{
-    Json,
-    extract::State,
-    response::{IntoResponse, Redirect},
+    Json, Router,
+    extract::{FromRef, FromRequestParts, OptionalFromRequestParts, State},
+    http::request::Parts,
+    response::{Html, IntoResponse, Redirect},
+    routing::{get, post},
 };
 use axum_extra::extract::{
     CookieJar,
@@ -21,7 +28,59 @@ use uuid::Uuid;
 const SESSION: &str = "session";
 const SESSION_TTL: u64 = 60 * 60 * 24 * 30;
 
-pub async fn connect(
+pub struct AwsConnection(pub SdkConfig);
+
+impl<S> OptionalFromRequestParts<S> for AwsConnection
+where
+    ConnectionPool: FromRef<S>,
+    SdkConfig: FromRef<S>,
+    S: Send + Sync,
+{
+    type Rejection = AppError;
+
+    async fn from_request_parts(
+        parts: &mut Parts,
+        state: &S,
+    ) -> Result<Option<Self>, Self::Rejection> {
+        let Ok(jar) = CookieJar::from_request_parts(parts, state).await;
+        let DatabaseConnection(mut db_conn) =
+            DatabaseConnection::from_request_parts(parts, state).await?;
+        if let Some(session) = jar.get(SESSION)
+            && let Ok(session_id) = session.value().parse::<Uuid>()
+            && let Some(external_id) = db_conn
+                .get::<_, Option<Uuid>>(format!("session:{session_id}:aws"))
+                .await?
+            && let Some(role_arn) = db_conn
+                .get::<_, Option<String>>(format!("aws:{external_id}"))
+                .await?
+            && !role_arn.is_empty()
+        {
+            return Ok(
+                try_assume_role(false, SdkConfig::from_ref(state), &role_arn, external_id)
+                    .await
+                    .ok()
+                    .map(Self),
+            );
+        }
+        Ok(None)
+    }
+}
+
+impl FromRef<Ctx> for SdkConfig {
+    fn from_ref(ctx: &Ctx) -> SdkConfig {
+        ctx.aws_cfg.clone()
+    }
+}
+
+pub fn mount() -> Router<Ctx> {
+    Router::new()
+        .route("/connect", post(connect))
+        .route("/events", post(events))
+        .route("/disconnect", post(disconnect))
+        .route("/status", get(status))
+}
+
+async fn connect(
     jar: CookieJar,
     DatabaseConnection(mut db_conn): DatabaseConnection,
     State(Ctx { prod, .. }): State<Ctx>,
@@ -73,7 +132,7 @@ struct Props {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-pub struct CfReq {
+struct CfReq {
     request_type: ReqType,
     request_id: String,
     stack_id: String,
@@ -102,7 +161,7 @@ struct CfRes {
     reason: Option<String>,
 }
 
-pub async fn events(
+async fn events(
     DatabaseConnection(mut db_conn): DatabaseConnection,
     State(Ctx {
         reqwest, aws_cfg, ..
@@ -219,4 +278,54 @@ async fn try_assume_role(
             "lambda-new-provider",
         )))
         .build())
+}
+
+async fn disconnect(
+    jar: CookieJar,
+    DatabaseConnection(mut db_conn): DatabaseConnection,
+    State(Ctx { client_url, .. }): State<Ctx>,
+) -> Result<impl IntoResponse, AppError> {
+    if let Some(session) = jar.get(SESSION)
+        && let Ok(session_id) = session.value().parse::<Uuid>()
+        && let Some(external_id) = db_conn
+            .get_del::<_, Option<Uuid>>(format!("session:{session_id}:aws"))
+            .await?
+    {
+        db_conn.del::<_, ()>(format!("aws:{external_id}")).await?;
+    }
+    Ok(Redirect::to(&format!("{client_url}/")))
+}
+
+#[derive(Template)]
+#[template(
+    ext = "html",
+    source = r#"
+<form
+    method="post"
+    action="{{ api_url }}/aws/{% if connected %}disconnect{% else %}connect{% endif %}"
+    {% if !connected %}target="_blank"{% endif %}
+>
+    <button class="btn btn-primary duration-300">
+        <span class="shrink-0 size-2.5 rounded-full {% if connected %}bg-green-500{% else %}bg-red-500{% endif %}"></span>
+        {% if connected %}disconnect aws{% else %}connect aws{% endif %}
+    </button>
+</form>
+"#
+)]
+struct StatusTemplate {
+    api_url: String,
+    connected: bool,
+}
+
+async fn status(
+    State(Ctx { api_url, .. }): State<Ctx>,
+    aws_conn: Option<AwsConnection>,
+) -> Result<Html<String>, AppError> {
+    Ok(Html(
+        StatusTemplate {
+            api_url,
+            connected: aws_conn.is_some(),
+        }
+        .render()?,
+    ))
 }

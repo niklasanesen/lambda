@@ -5,14 +5,26 @@
     <meta name="viewport" content="width=device-width" />
     <title>lambda</title>
     <meta name="description" content="a lambda deployment tool" />
+    <meta name="htmx-config" content='{"mode":"cors"}' />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="connect-src 'self' http://127.0.0.1:8080 https://api.lambda.new"
+    />
     <link rel="icon" href="favicon.ico" sizes="32x32" />
     <link rel="icon" href="favicon.svg" type="image/svg+xml" />
     <link href="styles/output.css" rel="stylesheet" />
+    <script src="scripts/main.js" defer></script>
+    <script src="scripts/htmx.min.js" defer></script>
   </head>
   <body>
     <header class="text-center pt-20 flex flex-col gap-1">
       <h1 class="text-xl font-semibold">lambda.new</h1>
       <p>a lambda deployment tool</p>
     </header>
+    <main class="flex flex-col items-center py-6">
+      <div hx-get="/aws/status" hx-trigger="load, focus from:window">
+        <div class="w-40 h-8 rounded-xl bg-neutral-900 animate-pulse"></div>
+      </div>
+    </main>
   </body>
 </html>

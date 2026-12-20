@@ -10,6 +10,7 @@
 
 @theme {
   --font-sans: "Geist", sans-serif;
+  --color-lambda: #889bb0;
 }
 
 @layer base {
@@ -17,3 +18,14 @@
     @apply bg-black text-white;
   }
 }
+
+@layer components {
+  .btn {
+    @apply inline-flex items-center justify-center h-8 px-4 shrink-0 whitespace-nowrap transition-colors rounded-xl gap-2;
+  }
+  .btn-primary {
+    @apply bg-white text-black hover:bg-lambda;
+  }
+}
+
+@source "../../src/";
